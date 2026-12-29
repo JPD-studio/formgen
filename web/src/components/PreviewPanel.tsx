@@ -17,10 +17,17 @@ const SAFETY_MARGIN = 6; // 実測値の誤差吸収用の余白
 // ページ内で明細行・以下余白・合計欄などに使える実高さ
 const CONTENT_HEIGHT = PAGE_HEIGHT - PAGE_PAD_TOP - PAGE_PAD_BOTTOM - SAFETY_MARGIN;
 
+// 1ページに収めるために縮小してよい下限。これ未満になる分量は複数ページに分ける
+const MIN_SCALE = 0.8;
+const CONTENT_WIDTH = PAGE_WIDTH - PAGE_PAD_LEFT - PAGE_PAD_RIGHT;
+
 interface PageLayout {
   items: LineItem[];
   showHeader: boolean;
-  showSummary: boolean;
+  showBlankRow: boolean;
+  showTotals: boolean;
+  showFooter: boolean;
+  scale: number;
 }
 
 const INVOICE_FOOTER_HEAD = `平素は格別のご高配を賜り、誠にありがとうございます。
@@ -170,7 +177,8 @@ export default function PreviewPanel({ data }: PreviewPanelProps) {
     </>
   );
 
-  const renderSummary = () => (
+  // 小計・合計と税率ごとの内訳。ページをまたいで分割しない
+  const renderTotals = () => (
     <>
       <div className="flex justify-end mb-3">
         <div className="w-[30%]">
@@ -220,7 +228,12 @@ export default function PreviewPanel({ data }: PreviewPanelProps) {
           {totals.base8 > 0 && <p className="mt-1 text-[8pt]">※ は軽減税率(8%)対象</p>}
         </div>
       </div>
+    </>
+  );
 
+  // 挨拶文・振込先など。入り切らないときは、この部分だけを次ページに送る
+  const renderFooter = () => (
+    <>
       <div className="mt-4 pt-2 space-y-2 text-[9pt]">
         {isInvoice ? (
           <>
@@ -262,80 +275,92 @@ export default function PreviewPanel({ data }: PreviewPanelProps) {
     const headerEl = root.querySelector<HTMLElement>('[data-m="header"]');
     const theadEl = root.querySelector<HTMLElement>('[data-m="thead"]');
     const blankRowEl = root.querySelector<HTMLElement>('[data-m="blankrow"]');
-    const summaryEl = root.querySelector<HTMLElement>('[data-m="summary"]');
+    const totalsEl = root.querySelector<HTMLElement>('[data-m="totals"]');
+    const footerEl = root.querySelector<HTMLElement>('[data-m="footer"]');
     const pagenumEl = root.querySelector<HTMLElement>('[data-m="pagenum"]');
     const rowEls = root.querySelectorAll<HTMLElement>('[data-m="row"]');
 
     const headerH = headerEl?.offsetHeight ?? 0;
     const theadH = theadEl?.offsetHeight ?? 0;
     const blankRowH = blankRowEl?.offsetHeight ?? 0;
-    const summaryH = summaryEl?.offsetHeight ?? 0;
+    const totalsH = totalsEl?.offsetHeight ?? 0;
+    const footerH = footerEl?.offsetHeight ?? 0;
     const pagenumH = pagenumEl?.offsetHeight ?? 0;
     const rowHeights = Array.from(rowEls).map(el => el.offsetHeight);
+    const sum = (idx: number[]) => idx.reduce((s, i) => s + (rowHeights[i] ?? 0), 0);
 
-    type Bucket = { itemIdx: number[]; showHeader: boolean; showSummary: boolean };
+    const allRows = items.map((_, i) => i);
+    const naturalH =
+      headerH + theadH + sum(allRows) + blankRowH + TABLE_MARGIN_BOTTOM + totalsH + footerH;
+    const fitScale = Math.min(1, CONTENT_HEIGHT / naturalH);
 
-    // まず合計欄のことは考えず、通常どおり先頭のページから明細を目一杯詰める。
-    // これで最後のページ以外は常にフル（自然な見た目）になる。
-    const bodyPages: Bucket[] = [];
-    {
-      let idx = 0;
-      while (idx < items.length) {
-        const isFirst = bodyPages.length === 0;
-        const overhead = isFirst ? headerH : pagenumH;
-        const budget = CONTENT_HEIGHT - overhead - theadH - TABLE_MARGIN_BOTTOM;
-        const itemIdx: number[] = [];
-        let used = 0;
-        while (idx < items.length) {
-          const rh = rowHeights[idx] ?? 0;
-          // 最低1行は必ず載せる（1行が丸ごとページ予算を超える極端なケースの無限ループ防止）
-          if (used + rh <= budget || itemIdx.length === 0) {
-            itemIdx.push(idx);
-            used += rh;
-            idx++;
-          } else {
-            break;
-          }
+    type Bucket = { itemIdx: number[]; showHeader: boolean };
+    const pages: PageLayout[] = [];
+
+    if (fitScale >= MIN_SCALE) {
+      // 1ページに収まる（少しはみ出すだけなら全体を縮小して収める）
+      pages.push({
+        items,
+        showHeader: true,
+        showBlankRow: true,
+        showTotals: true,
+        showFooter: true,
+        scale: fitScale,
+      });
+    } else {
+      // 先頭のページから明細を目一杯詰める
+      const budgetOf = (showHeader: boolean) =>
+        CONTENT_HEIGHT - (showHeader ? headerH : pagenumH) - theadH - TABLE_MARGIN_BOTTOM;
+      const bodyPages: Bucket[] = [{ itemIdx: [], showHeader: true }];
+      for (const i of allRows) {
+        let page = bodyPages[bodyPages.length - 1];
+        // 最低1行は必ず載せる（1行がページ予算を超える場合の空ページ防止）
+        if (page.itemIdx.length > 0 && sum(page.itemIdx) + rowHeights[i] > budgetOf(page.showHeader)) {
+          page = { itemIdx: [], showHeader: false };
+          bodyPages.push(page);
         }
-        bodyPages.push({ itemIdx, showHeader: isFirst, showSummary: false });
+        page.itemIdx.push(i);
       }
-      if (bodyPages.length === 0) {
-        bodyPages.push({ itemIdx: [], showHeader: true, showSummary: false });
-      }
-    }
 
-    // 最後のページに合計欄・振込先などのまとめを付けたい。
-    // 収まらない場合は、末尾の明細を1件ずつ追い出して収まるまで詰め直す
-    // （＝合計欄だけのために中身がほぼ空のページができるのを避けつつ、
-    //   途中のページを不必要に削らない）。
-    const carry: number[] = [];
-    {
+      // 合計欄が収まらなければ、末尾の明細を次ページへ送って合計欄と一緒にする
       const last = bodyPages[bodyPages.length - 1];
-      const overhead = last.showHeader ? headerH : pagenumH;
-      const pageBudget = CONTENT_HEIGHT - overhead - theadH - TABLE_MARGIN_BOTTOM;
-      while (true) {
-        const used = last.itemIdx.reduce((s, i) => s + (rowHeights[i] ?? 0), 0);
-        if (used + blankRowH + summaryH <= pageBudget) break;
-        if (last.itemIdx.length === 0) break; // これ以上は追い出せない
+      const carry: number[] = [];
+      while (
+        last.itemIdx.length > 0 &&
+        sum(last.itemIdx) + blankRowH + totalsH > budgetOf(last.showHeader)
+      ) {
         carry.unshift(last.itemIdx.pop() as number);
       }
+      if (carry.length > 0) bodyPages.push({ itemIdx: carry, showHeader: false });
+
+      bodyPages.forEach((p, n) => {
+        const isLast = n === bodyPages.length - 1;
+        pages.push({
+          items: p.itemIdx.map(i => items[i]),
+          showHeader: p.showHeader,
+          showBlankRow: isLast,
+          showTotals: isLast,
+          showFooter: false,
+          scale: 1,
+        });
+      });
+
+      const tail = bodyPages[bodyPages.length - 1];
+      if (sum(tail.itemIdx) + blankRowH + totalsH + footerH <= budgetOf(tail.showHeader)) {
+        pages[pages.length - 1].showFooter = true;
+      } else {
+        pages.push({
+          items: [],
+          showHeader: false,
+          showBlankRow: false,
+          showTotals: false,
+          showFooter: true,
+          scale: 1,
+        });
+      }
     }
 
-    let pages: Bucket[];
-    if (carry.length > 0) {
-      pages = [...bodyPages, { itemIdx: carry, showHeader: false, showSummary: true }];
-    } else {
-      bodyPages[bodyPages.length - 1].showSummary = true;
-      pages = bodyPages;
-    }
-
-    setLayout(
-      pages.map(p => ({
-        items: p.itemIdx.map(i => items[i]),
-        showHeader: p.showHeader,
-        showSummary: p.showSummary,
-      }))
-    );
+    setLayout(pages);
     // data は呼び出し元 (DocumentEditor) で再レンダリングのたびに新しいオブジェクト参照になるため、
     // 参照ではなく実内容のシリアライズ値を依存にする（でないと setLayout → 再レンダリング → 新しい data
     // 参照 → 再計測 … の無限ループになる）
@@ -349,21 +374,26 @@ export default function PreviewPanel({ data }: PreviewPanelProps) {
         key={pageNum}
         className={`bg-white w-[794px] min-h-[1123px] shadow-md print:shadow-none pt-[57px] pb-[57px] pl-[95px] pr-[114px] text-[10pt] font-serif flex flex-col relative mx-auto ${isLastOfAll ? '' : 'mb-6 print:mb-0 print-page-break'}`}
       >
-        {page.showHeader
-          ? renderHeader(`${pageNum} / ${totalPages}`)
-          : renderPageNumOnly(`${pageNum} / ${totalPages}`)}
+        <div style={page.scale < 1 ? { zoom: page.scale, width: CONTENT_WIDTH / page.scale } : undefined}>
+          {page.showHeader
+            ? renderHeader(`${pageNum} / ${totalPages}`)
+            : renderPageNumOnly(`${pageNum} / ${totalPages}`)}
 
-        <table className="w-full border-collapse border border-black mb-4">
-          <thead>{renderTableHeadRow()}</thead>
-          <tbody>
-            {page.items.map(item => (
-              <tr key={item.id}>{renderItemRowCells(item)}</tr>
-            ))}
-            {page.showSummary && <tr>{renderBlankRowCells()}</tr>}
-          </tbody>
-        </table>
+          {(page.items.length > 0 || page.showBlankRow) && (
+            <table className="w-full border-collapse border border-black mb-4">
+              <thead>{renderTableHeadRow()}</thead>
+              <tbody>
+                {page.items.map(item => (
+                  <tr key={item.id}>{renderItemRowCells(item)}</tr>
+                ))}
+                {page.showBlankRow && <tr>{renderBlankRowCells()}</tr>}
+              </tbody>
+            </table>
+          )}
 
-        {page.showSummary && renderSummary()}
+          {page.showTotals && renderTotals()}
+          {page.showFooter && renderFooter()}
+        </div>
       </div>
     );
   };
@@ -397,8 +427,11 @@ export default function PreviewPanel({ data }: PreviewPanelProps) {
             <tr data-m="blankrow">{renderBlankRowCells()}</tr>
           </tbody>
         </table>
-        <div data-m="summary" className="flow-root">
-          {renderSummary()}
+        <div data-m="totals" className="flow-root">
+          {renderTotals()}
+        </div>
+        <div data-m="footer" className="flow-root">
+          {renderFooter()}
         </div>
         <div data-m="pagenum" className="flow-root">
           {renderPageNumOnly('0 / 0')}
